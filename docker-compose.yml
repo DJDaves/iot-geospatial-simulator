@@ -1,3 +1,4 @@
+cat > docker-compose.yml << 'EOF'
 version: '3.8'
 
 networks:
@@ -5,13 +6,15 @@ networks:
     driver: bridge
 
 services:
+  # PostgreSQL with PostGIS
   postgres:
     image: postgis/postgis:15-3.3
     container_name: iot-postgres
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-iot_password_123}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-iot_password}
       POSTGRES_DB: iot_geospatial
+      POSTGRES_MULTIPLE_EXTENSIONS: postgis,postgis_topology,pg_partman
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
@@ -20,23 +23,121 @@ services:
     networks:
       - iot-network
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
+  # n8n workflow automation
   n8n:
     image: n8nio/n8n:latest
     container_name: iot-n8n
     environment:
       - N8N_PROTOCOL=http
+      - N8N_HOST=localhost
+      - N8N_PORT=${N8N_PORT:-5678}
       - DB_TYPE=postgresdb
       - DB_POSTGRESDB_HOST=postgres
+      - DB_POSTGRESDB_PORT=5432
+      - DB_POSTGRESDB_DATABASE=iot_geospatial
       - DB_POSTGRESDB_USER=postgres
-      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD:-iot_password_123}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD:-iot_password}
+      - N8N_METRICS=true
+      - GENERIC_TIMEZONE=Europe/Rome
     ports:
       - "${N8N_PORT:-5678}:5678"
+    volumes:
+      - n8n-data:/home/node/.n8n
+    networks:
+      - iot-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Web UI
+  web-ui:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.web
+    container_name: iot-web-ui
+    environment:
+      - PORT=${WEB_UI_PORT:-8080}
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=iot_geospatial
+      - DB_USER=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD:-iot_password}
+      - SECRET_KEY=${SECRET_KEY:-dev-secret-key}
+    ports:
+      - "${WEB_UI_PORT:-8080}:8080"
+    volumes:
+      - ./src/web/static:/app/src/web/static
+      - ./src/web/templates:/app/src/web/templates
     networks:
       - iot-network
     depends_on:
       - postgres
     restart: unless-stopped
 
+  # Simulator service
+  simulator:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.simulator
+    container_name: iot-simulator
+    environment:
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=iot_geospatial
+      - DB_USER=postgres
+      - DB_PASSWORD=${POSTGRES_PASSWORD:-iot_password}
+      - SIMULATION_INTERVAL=1.0
+      - NUM_SENSORS=10
+    networks:
+      - iot-network
+    depends_on:
+      - postgres
+    restart: unless-stopped
+
+  # Monitoring: Prometheus
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: iot-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    networks:
+      - iot-network
+    restart: unless-stopped
+
+  # Monitoring: Grafana
+  grafana:
+    image: grafana/grafana:latest
+    container_name: iot-grafana
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+      - GF_INSTALL_PLUGINS=grafana-piechart-panel
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./config/grafana:/etc/grafana/provisioning
+    networks:
+      - iot-network
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
 volumes:
   postgres-data:
+  n8n-data:
+  prometheus-data:
+  grafana-data:
+EOF
